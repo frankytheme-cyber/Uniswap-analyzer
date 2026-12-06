@@ -35,6 +35,7 @@ function formatPrice(p: number): string {
 
 function fmtUsd(n: number): string {
   if (n === 0) return '$0'
+  if (n < 0) return '−' + fmtUsd(-n)
   if (n < 0.01) return '<$0.01'
   return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
@@ -94,16 +95,16 @@ function PositionRow({ position, chain, onAnalyze }: { position: WalletPosition;
 
   // Net = IL + fee accumulate (% sul capitale depositato). Solo per posizioni aperte.
   const totalAccruedFeesUSD = position.uncollectedFeesUSD + position.collectedFeesUSD
-  const feesPercent = position.initialValueUSD > 0 ? (totalAccruedFeesUSD / position.initialValueUSD) * 100 : 0
+  const feesPercent = position.hodlValueUSD > 0 ? (totalAccruedFeesUSD / position.hodlValueUSD) * 100 : 0
   const netPercent  = !isClosed && position.ilPercent !== null ? position.ilPercent + feesPercent : null
 
-  // APY annuo del range: fee accumulate annualizzate sul capitale depositato
-  const rangeAPY = (() => {
-    if (position.initialValueUSD <= 0 || !position.openedAt) return null
+  // APR annuo del range: fee accumulate annualizzate sul capitale depositato
+  const rangeAPR = (() => {
+    if (position.partialFees || position.initialValueUSD <= 0 || !position.openedAt || (isClosed && !position.closedAt)) return null
     const start = new Date(position.openedAt).getTime()
     const end   = position.closedAt ? new Date(position.closedAt).getTime() : Date.now()
     const days  = (end - start) / (1000 * 60 * 60 * 24)
-    if (days < 1) return null
+    if (!Number.isFinite(days) || days < 1) return null
     return (totalAccruedFeesUSD / position.initialValueUSD) * (365 / days) * 100
   })()
 
@@ -130,11 +131,12 @@ function PositionRow({ position, chain, onAnalyze }: { position: WalletPosition;
           {!isClosed && position.ilPercent !== null && (
             <span
               className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-50 border border-slate-200"
-              title="Impermanent Loss + Fee accumulate (% sul capitale depositato) = Net Return"
+              title="Confronto con i token depositati mantenuti ai prezzi attuali, inclusi i prelievi parziali."
             >
               <span className={position.ilPercent >= 0 ? 'text-emerald-700' : 'text-red-600'}>
                 IL {position.ilPercent >= 0 ? '+' : ''}{position.ilPercent.toFixed(2)}%
               </span>
+              {!position.partialFees && <>
               <span className="text-slate-300">+</span>
               <span className="text-emerald-600">
                 Fee +{feesPercent.toFixed(2)}%
@@ -143,6 +145,7 @@ function PositionRow({ position, chain, onAnalyze }: { position: WalletPosition;
               <span className={`font-bold ${(netPercent ?? 0) >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
                 Net {(netPercent ?? 0) >= 0 ? '+' : ''}{(netPercent ?? 0).toFixed(2)}%
               </span>
+              </>}
             </span>
           )}
           {isClosed && position.pnlPercent !== null && (
@@ -181,15 +184,15 @@ function PositionRow({ position, chain, onAnalyze }: { position: WalletPosition;
                 <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                   <span className="text-[11px] font-semibold text-indigo-500 shrink-0">Price</span>
                   <span className="font-mono text-xs font-bold text-indigo-600 whitespace-nowrap truncate">
-                    {position.currentPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    {formatPrice(position.currentPrice)}
                     <span className="text-[10px] text-indigo-400 ml-1">{position.token1}</span>
                   </span>
                 </div>
               )}
-              {rangeAPY !== null && (
+              {rangeAPR !== null && (
                 <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <span className="text-[11px] font-semibold text-emerald-600 shrink-0">APY</span>
-                  <span className="font-mono text-xs font-bold text-emerald-700">{rangeAPY.toFixed(2)}%</span>
+                  <span className="text-[11px] font-semibold text-emerald-600 shrink-0">APR fee</span>
+                  <span className="font-mono text-xs font-bold text-emerald-700">{rangeAPR.toFixed(2)}%</span>
                 </div>
               )}
             </div>
@@ -270,12 +273,14 @@ function PositionRow({ position, chain, onAnalyze }: { position: WalletPosition;
           ) : isClosed && position.version === 'v4' ? (
             <div className="bg-slate-50 rounded-lg p-2.5 sm:p-3 min-w-0">
               <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wide block text-slate-400">Fee</span>
-              <span className="text-[11px] text-slate-400 mt-1 block">Incluse nel PnL vs HODL</span>
+              <span className="text-[11px] text-slate-400 mt-1 block">Storico fee non disponibile</span>
             </div>
           ) : (
             <div />
           )}
         </div>
+
+        {position.partialFees && <p className="mt-2 text-xs text-slate-500">Lo storico delle fee ritirate è incompleto per questa posizione.</p>}
 
         {/* ─── Andamento prezzo / volume / fee (lazy) ─── */}
         {!isClosed && (
@@ -367,10 +372,10 @@ interface SummaryBarProps {
 }
 
 function SummaryBar({ totalOpen, totalClosed, inRange, outOfRange, v3Count, v4Count, totalUncollectedFeesUSD, totalCollectedFeesUSD, totalFeesUSD, positions }: SummaryBarProps) {
-  const closedPositions    = positions.filter((p) => p.status === 'closed')
+  const closedPositions    = positions.filter((p) => p.status === 'closed' && p.pnlVsHodlUSD != null)
   const totalPnlVsHodlUSD  = closedPositions.reduce((s, p) => s + (p.pnlVsHodlUSD ?? 0), 0)
   const pnlVsHodlPositive  = totalPnlVsHodlUSD >= 0
-  const hasV4              = positions.some((p) => p.version === 'v4')
+  const partialFees = positions.some(p => p.partialFees)
 
   return (
     <div className="space-y-3">
@@ -413,12 +418,12 @@ function SummaryBar({ totalOpen, totalClosed, inRange, outOfRange, v3Count, v4Co
         </details>
       )}
 
-      {totalFeesUSD > 0 && (
+      {(totalFeesUSD > 0 || partialFees) && (
         <div className="bg-gradient-to-r from-emerald-50 to-amber-50 border border-emerald-200 rounded-xl px-4 sm:px-5 py-3 sm:py-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
             <div>
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Fee accumulate{hasV4 && ' (solo V3 — V4 incluse nel PnL)'}
+                {partialFees ? 'Fee note · storico incompleto' : 'Fee accumulate'}
               </div>
               <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">{fmtUsd(totalFeesUSD)}</div>
             </div>
@@ -504,8 +509,8 @@ export default function MyPositions() {
   const [privacy, setPrivacy] = useState(Boolean(saved.wallet))
 
   const { data, isLoading, isError, error } = useWalletPositions(chain, query)
-  const { data: lidoData,   isLoading: lidoLoading   } = useLidoPosition(query)
-  const { data: aaveData,   isLoading: aaveLoading   } = useAavePosition(query)
+  const { data: lidoData,   isLoading: lidoLoading   } = useLidoPosition(chain === 'ethereum' ? query : '')
+  const { data: aaveData,   isLoading: aaveLoading   } = useAavePosition(chain === 'ethereum' ? query : '')
   const { data: tokensData, isLoading: tokensLoading } = useWalletTokens(chain, query)
 
   const handleSearch = (e: React.FormEvent) => {
@@ -609,15 +614,28 @@ export default function MyPositions() {
         {query && (() => {
           // ── Portfolio total ──────────────────────────────────────────────
           const lpUSD      = data
-            ? data.positions.filter((p) => p.status === 'open').reduce((s, p) => s + p.currentValueUSD + p.uncollectedFeesUSD, 0)
+            ? data.positions.reduce((s, p) => s + p.currentValueUSD + (p.claimableUSD ?? p.uncollectedFeesUSD), 0)
             : 0
           const lidoUSD    = lidoData?.totalUSD    ?? 0
           const aaveUSD    = aaveData?.netWorthUSD ?? 0
-          const tokensUSD  = tokensData?.totalUSD  ?? 0
+          const protocolTokens = new Set<string>()
+          if (chain === 'ethereum') {
+            if (lidoData?.stEthPriceUsd && lidoData.stEthBalance > 0) protocolTokens.add('0xae7ab96520de3a18e5e111b5eaab095312d7fe84')
+            if (lidoData?.stEthPriceUsd && lidoData.wstEthInEth > 0) protocolTokens.add('0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0')
+            for (const asset of aaveData?.supplied ?? []) {
+              if (asset.balanceUSD > 0 && asset.tokenAddress) protocolTokens.add(asset.tokenAddress.toLowerCase())
+            }
+            for (const debt of aaveData?.borrowed ?? []) {
+              if (debt.tokenAddress) protocolTokens.add(debt.tokenAddress.toLowerCase())
+            }
+          }
+          const walletTokens = tokensData?.tokens.filter(t => !protocolTokens.has(t.address.toLowerCase())) ?? []
+          const tokensUSD = walletTokens.reduce((sum,t) => sum + t.balanceUSD, 0)
+          const complete = data && tokensData && (chain !== 'ethereum' || (lidoData && aaveData))
           const grandTotal = lpUSD + lidoUSD + aaveUSD + tokensUSD
 
           const anyLoaded  = !!(data || lidoData || aaveData || tokensData)
-          const allLoading = isLoading && lidoLoading && aaveLoading && tokensLoading
+          const allLoading = isLoading && tokensLoading && (chain !== 'ethereum' || (lidoLoading && aaveLoading))
 
           // Preload: appena premi "Cerca" e finché nessun protocollo ha risposto,
           // mostra un unico indicatore di caricamento prima della griglia.
@@ -636,11 +654,11 @@ export default function MyPositions() {
           return (
           <>
           {/* ── Total portfolio card ──────────────────────────────────────── */}
-          {anyLoaded && !allLoading && grandTotal > 0 && (
+          {anyLoaded && !allLoading && (
             <div className="rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50 to-slate-50 px-4 sm:px-5 py-3 sm:py-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
-                  <div className="text-xs font-semibold uppercase tracking-wide text-indigo-500">Portafoglio totale</div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-indigo-500">{complete ? 'Portafoglio totale' : 'Portafoglio parziale'} · {chain}</div>
                   <div className={`text-2xl sm:text-3xl font-bold font-mono text-slate-900 mt-0.5 ${privacy ? 'blur-[6px] select-none' : ''}`}>
                     {fmtUsd(grandTotal)}
                   </div>
@@ -664,7 +682,7 @@ export default function MyPositions() {
                       <div className={`text-sm font-bold font-mono text-teal-700 ${privacy ? 'blur-[5px] select-none' : ''}`}>{fmtUsd(lidoUSD)}</div>
                     </div>
                   )}
-                  {aaveUSD > 0 && (
+                  {aaveUSD !== 0 && (
                     <div>
                       <div className="text-[11px] font-semibold uppercase tracking-wide text-violet-600">Aave</div>
                       <div className={`text-sm font-bold font-mono text-violet-700 ${privacy ? 'blur-[5px] select-none' : ''}`}>{fmtUsd(aaveUSD)}</div>
@@ -699,14 +717,15 @@ export default function MyPositions() {
                     ))}
                   </div>
                 ) : tokensData ? (
-                  <WalletTokensCard data={tokensData} privacy={privacy} />
+                  <WalletTokensCard data={{...tokensData, tokens:walletTokens, totalUSD:tokensUSD}} privacy={privacy} />
                 ) : (
                   <div className="rounded-xl border border-slate-200 px-4 py-5 text-sm text-slate-400" style={{ backgroundColor: 'var(--bg-surface)' }}>
-                    Nessun token trovato su questo wallet.
+                    Dati dei token non disponibili.
                   </div>
                 )}
               </div>
 
+              {chain === 'ethereum' && <>
               {/* Lido */}
               <div>
                 <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-2">
@@ -727,7 +746,7 @@ export default function MyPositions() {
                   <LidoCard position={lidoData} privacy={privacy} />
                 ) : (
                   <div className="rounded-xl border border-teal-200 px-4 py-5 text-sm text-slate-400" style={{ backgroundColor: 'var(--bg-surface)' }}>
-                    Nessuna posizione Lido su questo wallet.
+                    Dati Lido non disponibili.
                   </div>
                 )}
               </div>
@@ -752,11 +771,12 @@ export default function MyPositions() {
                   <AaveCard position={aaveData} privacy={privacy} />
                 ) : (
                   <div className="rounded-xl border border-violet-200 px-4 py-5 text-sm text-slate-400" style={{ backgroundColor: 'var(--bg-surface)' }}>
-                    Nessuna posizione Aave V3 su questo wallet.
+                    Dati Aave non disponibili.
                   </div>
                 )}
               </div>
 
+              </>}
             </div>
 
             {/* ── LEFT: Uniswap positions (first in DOM = mobile top) ────── */}
@@ -882,11 +902,11 @@ export default function MyPositions() {
             <h2 className="text-slate-700 font-semibold mb-3 text-base">Come vengono calcolate le fee Uniswap</h2>
             <p className="mb-3">
               Le fee da prelevare vengono calcolate on-chain tramite la formula <code className="text-xs bg-slate-100 px-1 rounded">feeGrowthInside</code> del
-              whitepaper Uniswap — non dal subgraph — garantendo dati accurati anche per posizioni V4 sul nuovo PoolManager.
+              protocollo Uniswap e i dati disponibili sulla rete selezionata.
             </p>
             <p>
-              Le fee ritirate provengono dallo storico The Graph e includono tutti i <code className="text-xs bg-slate-100 px-1 rounded">collect()</code> eseguiti dal wallet nel tempo.
-              Sono valorizzate al prezzo del token nel <strong>giorno di chiusura</strong> della posizione (valore realizzato), non al prezzo corrente — così la cifra resta stabile tra un aggiornamento e l'altro.
+              Per le posizioni V3, dalle somme riscosse viene sottratto il capitale ritirato.
+              Per le posizioni chiuse usiamo il prezzo del giorno di chiusura se disponibile, altrimenti il prezzo corrente.
             </p>
           </div>
           <div>

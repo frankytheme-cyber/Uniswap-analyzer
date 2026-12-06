@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "ai-color-palette",
+        "value": "*",
+        "files": [
+          "packages/frontend/src/pages/MyPositions.tsx"
+        ],
+        "createdAt": "2026-12-06T17:41:51.369Z",
+        "reason": "Revisione Codex: il contatore V4 usa il viola piatto per distinguere V4 da V3 azzurro; la stessa coppia di colori è presente in HEAD."
+      }
+    ]
+  }
+}

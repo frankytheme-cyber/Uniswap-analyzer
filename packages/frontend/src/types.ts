@@ -158,9 +158,12 @@ export interface WalletPosition {
   withdrawnValueUSD: number
   currentAmount0:   number
   currentAmount1:   number
+  claimableUSD:     number
+  hodlValueUSD:     number
   currentValueUSD:  number
   netToken0:        number
   netToken1:        number
+  partialFees:      boolean
   collectedFees0:   number
   collectedFees1:   number
   collectedFeesUSD: number
@@ -220,6 +223,7 @@ export interface LidoPosition {
 // ── Aave Finance ─────────────────────────────────────────────────────────────
 
 export interface AaveSuppliedAsset {
+  tokenAddress: string
   symbol:       string
   balance:      number   // underlying token amount
   balanceUSD:   number
@@ -228,6 +232,7 @@ export interface AaveSuppliedAsset {
 }
 
 export interface AaveBorrowedAsset {
+  tokenAddress: string
   symbol:    string
   amount:    number
   amountUSD: number
@@ -241,7 +246,7 @@ export interface AavePosition {
   totalBorrowedUSD: number
   netWorthUSD:      number
   healthFactor:     number   // 0 = no borrows / not applicable
-  netAPY:           number   // weighted net APY (%)
+  netAPY:           number | null   // weighted net APY (%)
   supplied:         AaveSuppliedAsset[]
   borrowed:         AaveBorrowedAsset[]
   lastUpdated:      string

@@ -31,6 +31,7 @@ const POOL_ADDRESSES_PROVIDER = '0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e'
 // ── Types (public API — unchanged from previous subgraph-backed impl) ─────────
 
 export interface AaveSuppliedAsset {
+  tokenAddress: string
   symbol:       string
   balance:      number
   balanceUSD:   number
@@ -39,6 +40,7 @@ export interface AaveSuppliedAsset {
 }
 
 export interface AaveBorrowedAsset {
+  tokenAddress: string
   symbol:    string
   amount:    number
   amountUSD: number
@@ -52,7 +54,7 @@ export interface AavePosition {
   totalBorrowedUSD: number
   netWorthUSD:      number
   healthFactor:     number
-  netAPY:           number
+  netAPY:           number | null
   supplied:         AaveSuppliedAsset[]
   borrowed:         AaveBorrowedAsset[]
   lastUpdated:      string
@@ -69,6 +71,14 @@ function getRpcUrl(): string {
 interface RpcRequest { id: number; to: string; data: string }
 
 async function ethCallBatch(calls: RpcRequest[]): Promise<Map<number, string>> {
+  const values = new Map<number, string>()
+  for (let start = 0; start < calls.length; start += 50) {
+    for (const [id, value] of await readBatch(calls.slice(start, start + 50))) values.set(id, value)
+  }
+  return values
+}
+
+async function readBatch(calls: RpcRequest[]): Promise<Map<number, string>> {
   const url = getRpcUrl()
   const body = calls.map(({ id, to, data }) => ({
     jsonrpc: '2.0', id,
@@ -168,16 +178,16 @@ function decodeBytes32Ascii(hex: string): string {
 
 const RAY = 10n ** 27n
 
-/** Convert RAY-scaled per-year rate to APR %. Matches Aave UI display convention. */
-function rayToAPR(ray: bigint): number {
-  return Number(ray * 10_000n / RAY) / 100
+/** Compound the RAY-scaled APR per second, as in Aave’s reserve formatter. */
+function rayToAPY(ray: bigint): number {
+  const secondsPerYear = 365 * 86400
+  const apr = Number(ray) / Number(RAY)
+  return 100 * Math.expm1(secondsPerYear * Math.log1p(apr / secondsPerYear))
 }
 
 function toTokenAmount(raw: bigint, decimals: number): number {
   if (raw === 0n) return 0
-  const d = 10n ** BigInt(decimals)
-  // 8 decimal precision in JS float
-  return Number(raw * 100_000_000n / d) / 100_000_000
+  return Number(raw) / 10 ** decimals
 }
 
 /** Aave V3 healthFactor is uint256, 1e18-scaled. MaxUint256 means no borrows. */
@@ -225,15 +235,8 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
     const userConfig     = uintAt(r1.get(3) ?? '0x', 0)
 
     // Aggregate amounts are in oracle base currency (USD) with 1e8 precision.
-    const totalCollateralBase = uintAt(accountData, 0)
-    const totalDebtBase       = uintAt(accountData, 1)
-    const healthFactorRaw     = uintAt(accountData, 5)
-
-    // Fast path: wallet has no Aave positions at all
-    if (totalCollateralBase === 0n && totalDebtBase === 0n) {
-      return emptyAavePosition(walletAddress)
-    }
-
+    const healthFactorRaw = uintAt(accountData, 5)
+    // An account can supply assets with collateral disabled and have no debt.
     if (reservesList.length === 0) {
       return emptyAavePosition(walletAddress)
     }
@@ -285,7 +288,7 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
         asset:                    reservesList[i],
         id:                       Number(uintAt(rd, 7)),
         symbol:                   decodeString(sy),
-        decimals:                 Number(uintAt(de, 0)) || 18,
+        decimals:                 de === '0x' ? 18 : Number(uintAt(de, 0)),
         priceUsd:                 Number(priceRaw) / 1e8,
         aTokenAddress:            addressAt(rd, 8),
         stableDebtTokenAddress:   addressAt(rd, 9),
@@ -320,10 +323,11 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
         // userConfiguration bitmap: bit (2*id + 1) = "used as collateral"
         const isCollateral = ((userConfig >> BigInt(2 * m.id + 1)) & 1n) === 1n
         supplied.push({
+          tokenAddress: m.aTokenAddress,
           symbol:     m.symbol,
           balance,
           balanceUSD: balance * m.priceUsd,
-          apy:        rayToAPR(m.liquidityRate),
+          apy:        rayToAPY(m.liquidityRate),
           isCollateral,
         })
       }
@@ -334,7 +338,8 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
           symbol:    m.symbol,
           amount,
           amountUSD: amount * m.priceUsd,
-          apy:       rayToAPR(m.variableBorrowRate),
+          apy:       rayToAPY(m.variableBorrowRate),
+          tokenAddress: m.variableDebtTokenAddress,
           rateMode:  'variable',
         })
       }
@@ -345,7 +350,8 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
           symbol:    m.symbol,
           amount,
           amountUSD: amount * m.priceUsd,
-          apy:       rayToAPR(m.stableBorrowRate),
+          apy:       rayToAPY(m.stableBorrowRate),
+          tokenAddress: m.stableDebtTokenAddress,
           rateMode:  'stable',
         })
       }
@@ -361,9 +367,9 @@ export async function getAavePosition(walletAddress: string): Promise<AavePositi
 
     const supplyIncome = supplied.reduce((s, a) => s + a.balanceUSD * a.apy / 100, 0)
     const borrowCost   = borrowed.reduce((s, a) => s + a.amountUSD * a.apy / 100, 0)
-    const netAPY       = totalSuppliedUSD > 0
-      ? ((supplyIncome - borrowCost) / totalSuppliedUSD) * 100
-      : 0
+    const netAPY       = netWorthUSD > 0
+      ? ((supplyIncome - borrowCost) / netWorthUSD) * 100
+      : null
 
     return {
       walletAddress,

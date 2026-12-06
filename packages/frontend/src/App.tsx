@@ -9,6 +9,7 @@ import Home         from './pages/Home.tsx'
 import LearnIndex   from './pages/LearnIndex.tsx'
 import LearnDex     from './pages/LearnDex.tsx'
 import LearnLending from './pages/LearnLending.tsx'
+import BitcoinLab from './pages/BitcoinLab.tsx'
 import LearnBlockchain from './pages/LearnBlockchain.tsx'
 import LearnEthereum from './pages/LearnEthereum.tsx'
 import MyPositions  from './pages/MyPositions.tsx'
@@ -129,6 +130,7 @@ export default function App() {
           <Route path="/learn" element={<LearnIndex />} />
           <Route path="/learn/dex" element={<LearnDex />} />
           <Route path="/learn/lending" element={<LearnLending />} />
+          <Route path="/learn/bitcoin" element={<BitcoinLab />} />
           <Route path="/learn/blockchain" element={<LearnBlockchain />} />
           <Route path="/learn/ethereum" element={<LearnEthereum />} />
         </Route>

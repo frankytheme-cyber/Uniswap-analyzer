@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { GraphFetcher, GraphFetcherV4 } from '../fetchers/graph-fetcher.ts'
+import { GraphFetcher, GraphFetcherV4, positionRangeKey } from '../fetchers/graph-fetcher.ts'
 import type { Token, WalletPosition } from '../fetchers/graph-fetcher.ts'
 import { cache, CACHE_KEYS } from '../cache/cache-manager.ts'
 import {
@@ -18,13 +18,13 @@ const SUPPORTED_CHAINS = ['ethereum', 'arbitrum', 'base', 'polygon']
 /** Known stablecoins (lowercase symbols) — fallback to $1 when derivedETH is missing */
 const STABLECOINS = new Set([
   'usdt', 'usdc', 'usdc.e', 'dai', 'busd', 'tusd', 'usdp', 'frax', 'lusd',
-  'gusd', 'susd', 'eurs', 'eurt', 'usdd', 'pyusd', 'usdbc', 'usdb',
+  'gusd', 'susd', 'usdd', 'pyusd', 'usdbc', 'usdb',
 ])
 
 /** Returns USD price for a token, falling back to $1 for known stablecoins. */
 function tokenPriceUSD(token: Token, ethPriceUSD: number): number {
   const derived = parseFloat(token.derivedETH ?? '0')
-  if (derived > 0) return derived * ethPriceUSD
+  if (derived > 0 && ethPriceUSD > 0) return derived * ethPriceUSD
   // Fallback: stablecoins ≈ $1
   if (STABLECOINS.has(token.symbol.toLowerCase())) return 1
   return 0
@@ -117,7 +117,7 @@ function currentAmounts(
 }
 
 /** Enriches a raw WalletPosition with computed fields and a version tag. */
-function enrichPosition(
+export function enrichPosition(
   p: WalletPosition,
   version: 'v3' | 'v4',
   ethPriceUSD: number,
@@ -152,31 +152,21 @@ function enrichPosition(
   const initialValueUSD = initialToken0 * token0PriceUSD + initialToken1 * token1PriceUSD
   const currentValueUSD = current.amount0 * token0PriceUSD + current.amount1 * token1PriceUSD
 
-  const uncollected0 = Number(uncollected.owed0) / Math.pow(10, decimals0)
-  const uncollected1 = Number(uncollected.owed1) / Math.pow(10, decimals1)
+  const claim0 = Number(uncollected.owed0) / Math.pow(10, decimals0)
+  const claim1 = Number(uncollected.owed1) / Math.pow(10, decimals1)
+  const gross0 = Number(p.collectedToken0)
+  const gross1 = Number(p.collectedToken1)
+  const withdrawn0 = Number(p.withdrawnToken0)
+  const withdrawn1 = Number(p.withdrawnToken1)
+  // V3 tokensOwed includes principal removed from liquidity but still in the NFT.
+  const pending0 = version === 'v3' ? Math.min(claim0, Math.max(0, withdrawn0 - gross0)) : 0
+  const pending1 = version === 'v3' ? Math.min(claim1, Math.max(0, withdrawn1 - gross1)) : 0
+  const uncollected0 = claim0 - pending0
+  const uncollected1 = claim1 - pending1
   const uncollectedFeesUSD = uncollected0 * token0PriceUSD + uncollected1 * token1PriceUSD
-
-  // In the V3 subgraph, `collectedFeesToken0` tracks the TOTAL amount passed
-  // through `collect()` — which includes both fee income AND capital removed via
-  // `decreaseLiquidity()`. The `withdrawnToken0` field tracks the capital portion.
-  // Therefore: pure collected fees = collectedFeesToken0 − withdrawnToken0.
-  //
-  // KNOWN SUBGRAPH BUG: collectedFeesToken0 and collectedFeesToken1 often have
-  // IDENTICAL values (the subgraph copies token0 into token1). When this happens,
-  // the token1 fee value is completely wrong (e.g. 1960 "WETH" when it should be
-  // ~0.01). We detect this and zero out the corrupted field.
-  const rawCollected0 = parseFloat(p.collectedFeesToken0)
-  const rawCollected1 = parseFloat(p.collectedFeesToken1)
-
-  // Detect subgraph bug: if values are identical and both tokens have different
-  // decimals, the data is corrupted. Keep token0 (usually correct), zero token1.
-  const subgraphBug = rawCollected0 > 0 && rawCollected0 === rawCollected1
-      && p.pool.token0.decimals !== p.pool.token1.decimals
-
-  const collected0 = Math.max(0, rawCollected0 - parseFloat(p.withdrawnToken0))
-  const collected1 = subgraphBug
-    ? 0
-    : Math.max(0, rawCollected1 - parseFloat(p.withdrawnToken1))
+  const claimableUSD = claim0 * token0PriceUSD + claim1 * token1PriceUSD
+  const collected0 = Math.max(0, gross0 - withdrawn0)
+  const collected1 = p.suspectSecondCollection ? 0 : Math.max(0, gross1 - withdrawn1)
   // Prefer the historical close-date price so the "ritirate" figure is stable;
   // fall back to current price when historical data is unavailable.
   const collectedFeesUSD = collectedFeePricesUSD
@@ -184,21 +174,18 @@ function enrichPosition(
     : collected0 * token0PriceUSD + collected1 * token1PriceUSD
 
   // ── IL (open) / PnL (closed) ──
-  const currentPrice = priceAtTick(currentTick, dec0, dec1)
+  const currentPrice = (Number(p.pool.sqrtPrice) / 2 ** 96) ** 2 * 10 ** (decimals0 - decimals1)
   let ilPercent: number | null = null
   let pnlPercent: number | null = null
   let pnlVsHodlUSD: number | null = null
 
-  const withdrawn0 = parseFloat(p.withdrawnToken0)
-  const withdrawn1 = parseFloat(p.withdrawnToken1)
 
   if (isOpen) {
     // Open position: IL = (LP value / HODL value - 1) × 100
     // This is pure impermanent loss — how much worse the LP is vs holding tokens.
-    const currentValueInToken1  = current.amount0 * currentPrice + current.amount1
-    const hodlValueInToken1     = initialToken0 * currentPrice + initialToken1
-    if (hodlValueInToken1 > 0) {
-      ilPercent = ((currentValueInToken1 / hodlValueInToken1) - 1) * 100
+    if (initialValueUSD > 0 && token0PriceUSD > 0 && token1PriceUSD > 0) {
+      const withdrawnAtCurrentPrices = withdrawn0 * token0PriceUSD + withdrawn1 * token1PriceUSD
+      ilPercent = ((currentValueUSD + withdrawnAtCurrentPrices) / initialValueUSD - 1) * 100
     }
   } else {
     // Closed position: PnL vs HODL = LP performance compared to simply holding tokens.
@@ -209,9 +196,9 @@ function enrichPosition(
     //               + (withdrawnToken1 + collectedFees1) × price1
     //   PnL vs HODL = (LP value / HODL value − 1) × 100
     const hodlUSD = initialToken0 * token0PriceUSD + initialToken1 * token1PriceUSD
-    const lpUSD   = (withdrawn0 + collected0) * token0PriceUSD
-                  + (withdrawn1 + collected1) * token1PriceUSD
-    if (hodlUSD > 0) {
+    const lpUSD   = (withdrawn0 + collected0 + uncollected0) * token0PriceUSD
+                  + (withdrawn1 + collected1 + uncollected1) * token1PriceUSD
+    if (version === 'v3' && !p.suspectSecondCollection && hodlUSD > 0 && token0PriceUSD > 0 && token1PriceUSD > 0) {
       pnlPercent = ((lpUSD / hodlUSD) - 1) * 100
       pnlVsHodlUSD = lpUSD - hodlUSD
     }
@@ -256,10 +243,13 @@ function enrichPosition(
     currentAmount0:   current.amount0,
     currentAmount1:   current.amount1,
     currentValueUSD,
+    claimableUSD,
+    hodlValueUSD: initialValueUSD,
     // Legacy net amounts
     netToken0:        net0,
     netToken1:        net1,
     // Fees
+    partialFees:      Boolean(p.suspectSecondCollection) || version === 'v4',
     collectedFees0:   collected0,
     collectedFees1:   collected1,
     collectedFeesUSD,
@@ -319,9 +309,16 @@ router.get('/:chain/:address/positions', async (req, res) => {
 
     // Split V3 into open/closed, attach closedAtTimestamp + historicWithdrawnUSD from burn events
     const openV3   = v3Raw.filter((p) => p.liquidity !== '0')
+    const seenRanges = new Set<string>()
+    const sharedRanges = new Set<string>()
+    for (const p of v3Raw) {
+      const key = positionRangeKey(p)
+      if (seenRanges.has(key)) sharedRanges.add(key)
+      seenRanges.add(key)
+    }
     const closedV3 = v3Raw.filter((p) => p.liquidity === '0').map((p) => {
       const burnKey = `${p.pool.id}:${p.tickLower.tickIdx}:${p.tickUpper.tickIdx}`
-      const burn = burnInfo.get(burnKey)
+      const burn = sharedRanges.has(burnKey) ? undefined : burnInfo.get(burnKey)
       return burn
         ? { ...p, closedAtTimestamp: burn.timestamp, closeTxHash: burn.txHash, historicWithdrawnUSD: burn.totalAmountUSD }
         : p
@@ -366,13 +363,12 @@ router.get('/:chain/:address/positions', async (req, res) => {
 
     // ── Compute uncollected fees on-chain ──
 
-    // V3: one batch RPC call per position (5 eth_calls each, batched)
-    const v3FeeMap = await getUncollectedFeesBatchV3(chain, openV3.map((p) => ({
+    // A zero-liquidity NFT can still have unclaimed balances.
+    const v3FeeMap = await getUncollectedFeesBatchV3(chain, v3Raw.filter(p => p.owner.toLowerCase() === address.toLowerCase()).map((p) => ({
       tokenId:     p.id,
       poolAddress: p.pool.id,
       tickLower:   parseInt(p.tickLower.tickIdx),
       tickUpper:   parseInt(p.tickUpper.tickIdx),
-      currentTick: parseInt(p.pool.tick),
     })))
 
     // V4: resolve tokenIds → (poolId, tickLower, tickUpper) via PositionManager storage,
@@ -381,41 +377,17 @@ router.get('/:chain/:address/positions', async (req, res) => {
     const v4Resolved = await resolveV4TokenIds(chain, v4TokenIds, v4PoolIds)
 
     // Match resolved tokenIds to our aggregated V4 positions
-    type V4Match = { tokenId: string; positionKey: string }
-    const v4Matches = new Map<string, V4Match>()
-
+    const v4FeeMap = await getUncollectedFeesBatchV4(chain, v4Resolved)
+    const feesByRange = new Map<string, { owed0: bigint; owed1: bigint }>()
     for (const info of v4Resolved) {
-      const posKey = `${info.poolId}:${info.tickLower}:${info.tickUpper}`
-      // Match against open V4 position IDs (format: v4:poolId:tickLower:tickUpper)
-      const matchingPos = openV4.find((p) => {
-        const tl = parseInt(p.tickLower.tickIdx)
-        const tu = parseInt(p.tickUpper.tickIdx)
-        return p.pool.id === info.poolId && tl === info.tickLower && tu === info.tickUpper
-      })
-      if (matchingPos && !v4Matches.has(matchingPos.id)) {
-        v4Matches.set(matchingPos.id, { tokenId: info.tokenId, positionKey: posKey })
-      }
+      const fee = v4FeeMap.get(info.tokenId)
+      if (!fee) continue
+      const key = `${info.poolId}:${info.tickLower}:${info.tickUpper}`
+      const sum = feesByRange.get(key) ?? { owed0: 0n, owed1: 0n }
+      sum.owed0 += fee.fees0
+      sum.owed1 += fee.fees1
+      feesByRange.set(key, sum)
     }
-
-    const v4FeeInputs = Array.from(v4Matches.entries())
-      .map(([posId, match]) => {
-        const pos = openV4.find((p) => p.id === posId)!
-        return {
-          tokenId:   match.tokenId,
-          poolId:    pos.pool.id,
-          tickLower: parseInt(pos.tickLower.tickIdx),
-          tickUpper: parseInt(pos.tickUpper.tickIdx),
-          _posId:    posId,
-        }
-      })
-
-    const v4FeeMap = await getUncollectedFeesBatchV4(
-      chain,
-      v4FeeInputs.map(({ tokenId, poolId, tickLower, tickUpper }) => ({ tokenId, poolId, tickLower, tickUpper })),
-    )
-
-    // Build tokenId → posId lookup for fee assignment
-    const v4TokenToPos = new Map(v4FeeInputs.map((f) => [f.tokenId, f._posId]))
 
     // ── Build enriched positions ──
 
@@ -425,20 +397,15 @@ router.get('/:chain/:address/positions', async (req, res) => {
         const uc = v3FeeMap.get(p.id)
         return enrichPosition(p, 'v3', ethPriceUSD, uc ? { owed0: uc.fees0, owed1: uc.fees1 } : undefined)
       }),
-      // Closed V3 (no uncollected fees, but may have collectedFees valued at close-date prices)
-      ...closedV3.map((p) => enrichPosition(p, 'v3', ethPriceUSD, undefined, closedFeePrices.get(p.id))),
+      // Closed V3: value realized fees at close-date prices when available.
+      ...closedV3.map((p) => {
+        const uc = v3FeeMap.get(p.id)
+        return enrichPosition(p, 'v3', ethPriceUSD, uc && { owed0: uc.fees0, owed1: uc.fees1 }, closedFeePrices.get(p.id))
+      }),
       // Closed V4 (no uncollected fees)
       ...closedV4.map((p) => enrichPosition(p, 'v4', ethPriceUSD)),
       // Open V4 with uncollected fees
-      ...openV4.map((p) => {
-        // Find the fee result by looking up which tokenId mapped to this position
-        const match = v4Matches.get(p.id)
-        if (match) {
-          const uc = v4FeeMap.get(match.tokenId)
-          if (uc) return enrichPosition(p, 'v4', ethPriceUSD, { owed0: uc.fees0, owed1: uc.fees1 })
-        }
-        return enrichPosition(p, 'v4', ethPriceUSD)
-      }),
+      ...openV4.map((p) => enrichPosition(p, 'v4', ethPriceUSD, feesByRange.get(positionRangeKey(p)))),
     ]
 
     // Sort: open positions first, then closed

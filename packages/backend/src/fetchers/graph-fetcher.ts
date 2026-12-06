@@ -6,7 +6,7 @@ import { GraphQLClient, gql } from 'graphql-request'
 
 const CHAIN_TO_SUBGRAPH_ID: Record<string, string> = {
   ethereum: '5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV',
-  arbitrum: 'FbCGRftH4a3yZugY7TnbYgPJVEv2LvMT6oF1fxPe9aFM',
+  arbitrum: '3V7ZY6muhxaQL5qvntX1CFXJ32W7BxXZTGTwmpH5J4t3',
   base:     '43Hwfi3dJSoGpyas9VwNoDAv55yjgGrPpNSmbQZArzMG',
   polygon:  '3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm',
 }
@@ -137,8 +137,9 @@ export interface WalletPosition {
   depositedToken1: string
   withdrawnToken0: string
   withdrawnToken1: string
-  collectedFeesToken0: string
-  collectedFeesToken1: string
+  suspectSecondCollection?: boolean
+  collectedToken0: string
+  collectedToken1: string
   /** The opening (mint) transaction */
   transaction?: { id: string; timestamp: string }
   /** Unix timestamp (seconds) of the opening transaction */
@@ -153,6 +154,10 @@ export interface WalletPosition {
   historicDepositUSD?: number
   /** USD value of the withdrawal at the time of the burn event (from subgraph amountUSD) */
   historicWithdrawnUSD?: number
+}
+
+export function positionRangeKey(p: WalletPosition): string {
+  return `${p.pool.id}:${p.tickLower.tickIdx}:${p.tickUpper.tickIdx}`
 }
 
 /** Raw event from V4 ModifyLiquidity entity */
@@ -325,7 +330,7 @@ const GET_POOL_TICKS = gql`
 `
 
 // Position fragment — reused in both owner-based and transaction-based queries
-const POSITION_FIELDS = `
+const positionFields = (chain: string) => `
   id
   owner
   pool {
@@ -345,13 +350,14 @@ const POSITION_FIELDS = `
   depositedToken1
   withdrawnToken0
   withdrawnToken1
-  collectedFeesToken0
-  collectedFeesToken1
+  ${chain === 'ethereum' || chain === 'base'
+    ? 'collectedToken0: collectedFeesToken0 collectedToken1: collectedFeesToken1'
+    : 'collectedToken0 collectedToken1'}
   transaction { id timestamp }
 `
 
 /** Positions still owned by the wallet (includes open + closed-but-not-burned). */
-const GET_WALLET_POSITIONS_BY_OWNER = gql`
+const getWalletPositionsByOwner = (chain: string) => gql`
   query GetWalletPositionsByOwner($owner: String!, $lastId: String!) {
     positions(
       first: 1000
@@ -359,7 +365,7 @@ const GET_WALLET_POSITIONS_BY_OWNER = gql`
       orderBy: id
       orderDirection: desc
     ) {
-      ${POSITION_FIELDS}
+      ${positionFields(chain)}
     }
   }
 `
@@ -386,13 +392,13 @@ const GET_WALLET_MINTS = gql`
 `
 
 /** Fetch positions by their mint transaction IDs (finds burned NFT positions). */
-const GET_POSITIONS_BY_TX = gql`
+const getPositionsByTx = (chain: string) => gql`
   query GetPositionsByTx($txIds: [String!]!) {
     positions(
       first: 1000
       where: { transaction_in: $txIds }
     ) {
-      ${POSITION_FIELDS}
+      ${positionFields(chain)}
     }
   }
 `
@@ -512,7 +518,7 @@ const GET_TOKEN_DAY_PRICES = gql`
 export class GraphFetcher {
   protected client: GraphQLClient
 
-  constructor(chain: string, subgraphMap: Record<string, string> = CHAIN_TO_SUBGRAPH_ID) {
+  constructor(protected readonly chain: string, subgraphMap: Record<string, string> = CHAIN_TO_SUBGRAPH_ID) {
     const subgraphId = subgraphMap[chain]
     if (!subgraphId) {
       throw new Error(`Unsupported chain: ${chain}. Supported: ${Object.keys(subgraphMap).join(', ')}`)
@@ -628,7 +634,7 @@ export class GraphFetcher {
       let lastId = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'
       while (true) {
         const data = await this.client.request<{ positions: RawV3Position[] }>(
-          GET_WALLET_POSITIONS_BY_OWNER,
+          getWalletPositionsByOwner(this.chain),
           { owner: ownerLc, lastId }
         )
         const batch = data.positions ?? []
@@ -640,15 +646,7 @@ export class GraphFetcher {
 
       // 2. Discover burned positions via mint events (origin = wallet)
       //    Collect transaction IDs + historic amountUSD per position key
-      interface MintInfo {
-        txId: string
-        amountUSD: number
-        poolId: string
-        tickLower: string
-        tickUpper: string
-      }
       const mintTxIds = new Set<string>()
-      const mintsByTx = new Map<string, MintInfo>()
       // Map: "poolId:tickLower:tickUpper" → total deposited USD (sum of all mints for same position)
       const mintDepositUSD = new Map<string, number>()
       // Map: "poolId:tickLower:tickUpper" → { amount0, amount1 } from mint events
@@ -663,13 +661,6 @@ export class GraphFetcher {
         if (batch.length === 0) break
         for (const m of batch) {
           mintTxIds.add(m.transaction.id)
-          mintsByTx.set(m.transaction.id, {
-            txId: m.transaction.id,
-            amountUSD: parseFloat(m.amountUSD),
-            poolId: m.pool.id,
-            tickLower: m.tickLower,
-            tickUpper: m.tickUpper,
-          })
           // Accumulate deposit USD + token amounts per position key
           const posKey = `${m.pool.id}:${m.tickLower}:${m.tickUpper}`
           mintDepositUSD.set(posKey, (mintDepositUSD.get(posKey) ?? 0) + parseFloat(m.amountUSD))
@@ -691,12 +682,12 @@ export class GraphFetcher {
       for (let i = 0; i < txIdArray.length; i += 100) {
         const chunk = txIdArray.slice(i, i + 100)
         const data = await this.client.request<{ positions: RawV3Position[] }>(
-          GET_POSITIONS_BY_TX,
+          getPositionsByTx(this.chain),
           { txIds: chunk }
         )
         for (const p of data.positions ?? []) {
           // Only add positions not already found via owner query
-          if (!ownedIds.has(p.id)) {
+          if (!ownedIds.has(p.id) && p.liquidity === '0' && /^0x0{40}$/i.test(p.owner)) {
             burnedPositions.push(p)
             ownedIds.add(p.id)
           }
@@ -705,19 +696,33 @@ export class GraphFetcher {
 
       // 4. Merge and enrich with timestamps + historic USD values + fallback token amounts
       const allPositions = [...ownedPositions, ...burnedPositions]
+      const rangeCounts = new Map<string, number>()
+      for (const p of allPositions) {
+        const key = positionRangeKey(p)
+        rangeCounts.set(key, (rangeCounts.get(key) ?? 0) + 1)
+      }
       return allPositions.map((p) => {
         const posKey = `${p.pool.id}:${p.tickLower.tickIdx}:${p.tickUpper.tickIdx}`
-        const mintTokens = mintDepositTokens.get(posKey)
-        // Prefer mint event amounts over Position.depositedToken fields.
-        // The Position entity's depositedToken0/1 can be zero or stale for burned
-        // positions — mint events are the authoritative source for deposit amounts.
+        const uniqueRange = rangeCounts.get(posKey) === 1
+        const mintTokens = uniqueRange ? mintDepositTokens.get(posKey) : undefined
+        // A pool/range can be reused by an NFT that has since been transferred.
+        // Attribute event USD only when the token sums reconcile to this NFT.
+        const missingBurnedDeposit = /^0x0{40}$/i.test(p.owner)
+          && Number(p.depositedToken0) === 0 && Number(p.depositedToken1) === 0
+        const matchesAmount = (sum: number, stored: string) =>
+          Math.abs(sum - Number(stored)) <= Math.abs(sum) * 1e-10
+        const useMint = mintTokens && (missingBurnedDeposit ||
+          (matchesAmount(mintTokens.amount0, p.depositedToken0) && matchesAmount(mintTokens.amount1, p.depositedToken1)))
         return {
           ...p,
-          depositedToken0: mintTokens ? String(mintTokens.amount0) : p.depositedToken0,
-          depositedToken1: mintTokens ? String(mintTokens.amount1) : p.depositedToken1,
+          suspectSecondCollection: (this.chain === 'base' || this.chain === 'ethereum')
+            && Number(p.collectedToken0) > 0 && p.collectedToken0 === p.collectedToken1
+            && p.pool.token0.decimals !== p.pool.token1.decimals,
+          depositedToken0: useMint ? String(mintTokens.amount0) : p.depositedToken0,
+          depositedToken1: useMint ? String(mintTokens.amount1) : p.depositedToken1,
           openedAtTimestamp: p.transaction?.timestamp,
           openTxHash: p.transaction?.id,
-          historicDepositUSD: mintDepositUSD.get(posKey),
+          historicDepositUSD: useMint ? mintDepositUSD.get(posKey) : undefined,
         }
       })
     } catch (error) {
@@ -987,8 +992,8 @@ export class GraphFetcherV4 extends GraphFetcher {
             withdrawnToken0:     g.withdrawn0.toString(),
             withdrawnToken1:     g.withdrawn1.toString(),
             // V4 does not track per-position collected fees in the subgraph
-            collectedFeesToken0: '0',
-            collectedFeesToken1: '0',
+            collectedToken0: '0',
+            collectedToken1: '0',
             openedAtTimestamp:   g.firstTimestamp,
             closedAtTimestamp:   !isOpen ? g.lastTimestamp : undefined,
             historicDepositUSD:  g.depositUSD > 0 ? g.depositUSD : undefined,

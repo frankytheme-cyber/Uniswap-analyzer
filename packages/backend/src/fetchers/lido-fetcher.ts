@@ -125,7 +125,7 @@ async function getLidoRewardsFromApi(walletAddress: string, limit = 30): Promise
   const url = new URL('https://stake.lido.fi/api/rewards')
   url.searchParams.set('address',      walletAddress)
   url.searchParams.set('currency',     'usd')
-  url.searchParams.set('onlyRewards',  'false')
+  url.searchParams.set('onlyRewards',  'true')
   url.searchParams.set('archiveRate',  'true')
   url.searchParams.set('skip',         '0')
   url.searchParams.set('limit',        String(limit))
@@ -140,8 +140,9 @@ async function getLidoRewardsFromApi(walletAddress: string, limit = 30): Promise
 
   const json = await res.json() as LidoRewardsApiResponse
 
+  const cutoff = Date.now() / 1000 - 30 * 86400
   const events: LidoRewardDay[] = (json.events ?? [])
-    .filter((e) => e.type === 'reward')
+    .filter((e) => e.type === 'reward' && Number(e.blockTime) >= cutoff)
     .map((e) => ({
       timeUnix:   parseInt(e.blockTime),
       apr:        parseFloat(e.apr),
@@ -152,9 +153,9 @@ async function getLidoRewardsFromApi(walletAddress: string, limit = 30): Promise
 
   return {
     events,
-    totalEth:      decWeiToEth(json.totals?.ethRewards ?? '0'),
-    totalUsd:      parseFloat(json.totals?.currencyRewards ?? '0'),
-    averageApr:    parseFloat(json.averageApr ?? '0'),
+    totalEth:      events.reduce((sum, e) => sum + e.rewardsEth, 0),
+    totalUsd:      events.reduce((sum, e) => sum + e.rewardsUsd, 0),
+    averageApr:    events.length ? events.reduce((sum, e) => sum + e.apr, 0) / events.length : 0,
     stEthPriceUsd: json.stETHCurrencyPrice?.usd ?? 0,
   }
 }

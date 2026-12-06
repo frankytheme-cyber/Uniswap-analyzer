@@ -115,6 +115,7 @@ export default function LearnBlockchain() {
 
         {/* Content */}
         <main className="flex-1 min-w-0 space-y-20">
+          <Link to="/learn/bitcoin" className="inline-flex items-center gap-2 font-semibold underline underline-offset-4">Simula un pagamento in bitcoin <ArrowRightIcon aria-hidden /></Link>
 
           {/* Intro callout */}
           <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg p-4 flex items-start gap-3">

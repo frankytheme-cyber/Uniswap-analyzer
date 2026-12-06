@@ -22,8 +22,8 @@ function fmtToken(n: number, symbol: string): string {
   return n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: decimals }) + ' ' + symbol
 }
 
-function fmtApy(n: number): string {
-  return n.toFixed(2) + '%'
+function fmtApy(n: number | null): string {
+  return n === null ? '—' : n.toFixed(2) + '%'
 }
 
 function HealthBar({ hf }: { hf: number }) {
@@ -214,8 +214,8 @@ export default function AaveCard({ position, privacy = false }: Props) {
             {totalBorrowedUSD > 0 && (
               <div className="flex items-center justify-between text-xs text-slate-500 -mt-3 mb-1">
                 <span>Net APY</span>
-                <span className={`font-semibold ${netAPY >= 0 ? 'text-emerald-600' : 'text-red-500'}`}>
-                  {netAPY >= 0 ? '+' : ''}{fmtApy(netAPY)}
+                <span className={`font-semibold ${netAPY !== null && netAPY >= 0 ? 'text-emerald-600' : 'text-red-500'}`}>
+                  {netAPY !== null && netAPY >= 0 ? '+' : ''}{fmtApy(netAPY)}
                 </span>
               </div>
             )}

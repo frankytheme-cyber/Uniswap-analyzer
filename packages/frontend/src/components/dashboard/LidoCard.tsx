@@ -14,6 +14,7 @@ function fmtStEth(n: number, decimals = 8): string {
 
 function fmtUsd(n: number): string {
   if (n === 0) return '$0'
+  if (n < 0) return '−' + fmtUsd(-n)
   if (n < 0.0001) return '<$0.0001'
   return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
@@ -45,7 +46,7 @@ export default function LidoCard({ position, privacy = false }: Props) {
     stEthPriceUsd,
   } = position
 
-  const hasPosition = totalEthValue > 0
+  const hasPosition = totalEthValue > 0 || wstEthBalance > 0 || rewards30d.length > 0
   const visibleRows  = showAll ? rewards30d : rewards30d.slice(0, ROWS_DEFAULT)
 
   return (
@@ -84,7 +85,7 @@ export default function LidoCard({ position, privacy = false }: Props) {
                 <div className="text-xs text-slate-400 mb-1">
                   stETH rewarded <span className="text-[10px]">(30gg)</span>
                 </div>
-                {totalRewards30dEth > 0 ? (
+                {rewards30d.length > 0 ? (
                   <>
                     <div className="font-bold text-emerald-600 text-sm font-mono leading-tight">
                       {fmtStEth(totalRewards30dEth)} stETH
@@ -97,9 +98,9 @@ export default function LidoCard({ position, privacy = false }: Props) {
               </div>
 
               <div>
-                <div className="text-xs text-slate-400 mb-1">Average APR *</div>
+                <div className="text-xs text-slate-400 mb-1">{rewards30d.length ? 'APR medio (30gg)' : 'APR corrente'}</div>
                 <div className="font-bold text-slate-800 text-sm leading-tight">
-                  {(averageApr || apr).toFixed(1)} %
+                  {(rewards30d.length ? averageApr : apr).toFixed(1)} %
                 </div>
               </div>
 
@@ -138,7 +139,7 @@ export default function LidoCard({ position, privacy = false }: Props) {
                     >
                       <span className="text-slate-500">{fmtDate(row.timeUnix)}</span>
                       <span className="text-right font-mono text-emerald-600">
-                        +{fmtStEth(row.rewardsEth)}
+                        {row.rewardsEth > 0 ? '+' : ''}{fmtStEth(row.rewardsEth)}
                       </span>
                       <span className="text-right font-mono text-emerald-600">
                         {fmtUsd(row.rewardsUsd)}

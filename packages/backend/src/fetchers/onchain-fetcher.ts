@@ -36,14 +36,17 @@ const SEL_TICKS        = '0xf30dba93'   // ticks(int24)
 
 // ── V4 Contract addresses ─────────────────────────────────────────────────────
 
-// PoolManager — singleton, same address on all chains (deployed Jan 31 2025)
-const POOL_MANAGER_V4 = '0x000000000004444c5dc75cB358380D2e3dE08A90'
+const POOL_MANAGER_V4: Record<string, string> = {
+  ethereum: '0x000000000004444c5dc75cB358380D2e3dE08A90',
+  base: '0x498581ff718922c3f8e6a244956af099b2652b2b',
+  polygon: '0x67366782805870060151383f4bbff9dab53e5cd6',
+}
 
 // V4 PositionManager address per chain (the `sender` in ModifyLiquidity events)
 const V4_POSITION_MANAGER: Record<string, string> = {
   ethereum: '0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e',
   base:     '0x7C5f5A4bBd8fD63184577525326123B519429bDc',
-  polygon:  '0x1Ec2eBf4F37FA7b5dB78f2fAFdBEf0C2345cA380',
+  polygon:  '0x1ec2ebf4f37e7363fdfe3551602425af0b3ceef9',
 }
 
 // PoolManager.extsload(bytes32) selector
@@ -190,12 +193,13 @@ function computeFees(
 /**
  * Computes uncollected fees for a single V3 position using on-chain data.
  *
- * Sends 5 eth_calls in one HTTP batch:
+ * Sends 6 eth_calls in one HTTP batch:
  *   1. NonfungiblePositionManager.positions(tokenId)
  *   2. Pool.feeGrowthGlobal0X128()
  *   3. Pool.feeGrowthGlobal1X128()
  *   4. Pool.ticks(tickLower)
  *   5. Pool.ticks(tickUpper)
+ *   6. Pool.slot0() for the current tick
  */
 export async function getUncollectedFeesV3(
   chain:       string,
@@ -203,17 +207,17 @@ export async function getUncollectedFeesV3(
   poolAddress: string,
   tickLower:   number,
   tickUpper:   number,
-  currentTick: number,
 ): Promise<UncollectedFees> {
   try {
     const rpcUrl = getRpcUrl(chain)
 
     const calls: RpcRequest[] = [
-      { id: 0, to: NFT_POSITION_MANAGER, data: SEL_POSITIONS + encodeUint256(BigInt(tokenId)) },
+      { id: 0, to: chain === 'base' ? '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1' : NFT_POSITION_MANAGER, data: SEL_POSITIONS + encodeUint256(BigInt(tokenId)) },
       { id: 1, to: poolAddress,          data: SEL_FG0 },
       { id: 2, to: poolAddress,          data: SEL_FG1 },
       { id: 3, to: poolAddress,          data: SEL_TICKS + encodeTick(tickLower) },
       { id: 4, to: poolAddress,          data: SEL_TICKS + encodeTick(tickUpper) },
+      { id: 5, to: poolAddress,          data: '0x3850c7bd' }, // slot0()
     ]
 
     const results = await ethCallBatch(rpcUrl, calls)
@@ -233,7 +237,9 @@ export async function getUncollectedFeesV3(
     const fgo0Upper = word(results.get(4)!, 2)
     const fgo1Upper = word(results.get(4)!, 3)
 
-    return computeFees(fg0, fg1, fgo0Lower, fgo1Lower, fgo0Upper, fgo1Upper, fgi0Last, fgi1Last, liquidity, currentTick, tickLower, tickUpper)
+    const currentPoolTick = Number(BigInt.asIntN(24, word(results.get(5)!, 1)))
+    const growth = computeFees(fg0, fg1, fgo0Lower, fgo1Lower, fgo0Upper, fgo1Upper, fgi0Last, fgi1Last, liquidity, currentPoolTick, tickLower, tickUpper)
+    return { fees0: growth.fees0 + word(posData, 10), fees1: growth.fees1 + word(posData, 11) }
   } catch (error) {
     console.warn(JSON.stringify({
       warning: 'getUncollectedFeesV3 failed — returning 0',
@@ -329,7 +335,7 @@ export async function getUncollectedFeesV4(
 
     const calls: RpcRequest[] = slots.map((slot, i) => ({
       id:   i,
-      to:   POOL_MANAGER_V4,
+      to:   POOL_MANAGER_V4[chain],
       data: SEL_EXTSLOAD + slot,
     }))
 
@@ -379,7 +385,6 @@ export async function getUncollectedFeesBatchV3(
     poolAddress: string
     tickLower:   number
     tickUpper:   number
-    currentTick: number
   }>,
 ): Promise<Map<string, UncollectedFees>> {
   const CONCURRENCY = 5
@@ -388,7 +393,7 @@ export async function getUncollectedFeesBatchV3(
   for (let i = 0; i < positions.length; i += CONCURRENCY) {
     const batch = positions.slice(i, i + CONCURRENCY)
     const resolved = await Promise.all(
-      batch.map((p) => getUncollectedFeesV3(chain, p.tokenId, p.poolAddress, p.tickLower, p.tickUpper, p.currentTick))
+      batch.map((p) => getUncollectedFeesV3(chain, p.tokenId, p.poolAddress, p.tickLower, p.tickUpper))
     )
     batch.forEach((p, idx) => result.set(p.tokenId, resolved[idx]))
   }
@@ -429,9 +434,7 @@ export async function getUncollectedFeesBatchV4(
 // V4 PositionManager — resolve tokenId → (poolId, tickLower, tickUpper)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// The V4 PositionManager stores `positionInfo[tokenId]` at storage slot 9.
-// Value is packed as: poolId(25 bytes) | tickUpper(3 bytes) | tickLower(3 bytes) | hasSubscriber(1 byte)
-const PM_POSITION_INFO_SLOT = 9n
+const SEL_POSITION_INFO = '0x' + keccak256Hash('positionInfo(uint256)').slice(0, 8)
 
 export interface V4PositionInfo {
   tokenId:   string
@@ -459,25 +462,12 @@ export async function resolveV4TokenIds(
   for (let i = 0; i < tokenIds.length; i += CONCURRENCY) {
     const batch = tokenIds.slice(i, i + CONCURRENCY)
 
-    // Read positionInfo[tokenId] via eth_getStorageAt
-    const resolved = await Promise.all(batch.map(async (tid) => {
-      const storageSlot = '0x' + keccak256(
-        encodeUint256(BigInt(tid)) + encodeUint256(PM_POSITION_INFO_SLOT)
-      )
-      const response = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0', id: 1,
-          method: 'eth_getStorageAt',
-          params: [pm, storageSlot, 'latest'],
-        }),
-      })
-      const json = await response.json() as { result?: string }
-      return { tid, val: json.result ?? '0x0' }
-    }))
-
-    for (const { tid, val } of resolved) {
+    const info = await ethCallBatch(rpcUrl, batch.map((tid, id) => ({
+      id, to: pm, data: SEL_POSITION_INFO + encodeUint256(BigInt(tid)),
+    })))
+    for (const [id, val] of info) {
+      if (!val || val === '0x') continue
+      const tid = batch[id]
       const raw = BigInt(val)
       if (raw === 0n) continue
 
